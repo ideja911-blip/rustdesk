@@ -2516,6 +2516,33 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 }
 
 pub fn load_custom_client() {
+    load_signed_custom_client();
+    // IT-MADE: build-time profiles, applied after any signed custom settings.
+    let (name, direction, disable_install, disable_settings, verification) =
+        match option_env!("ITMADE_PROFILE") {
+            Some("QuickSupport") => ("IT-MADE-QuickSupport", "incoming", "Y", "Y", "use-temporary-password"),
+            Some("Host") => ("IT-MADE-Host", "incoming", "N", "N", "use-permanent-password"),
+            Some("Administrator") => ("IT-MADE-Administrator", "outgoing", "Y", "Y", ""),
+            _ => return,
+        };
+    *config::APP_NAME.write().unwrap() = name.to_owned();
+    {
+        let mut hard = config::HARD_SETTINGS.write().unwrap();
+        for (k, v) in [("conn-type", direction), ("disable-installation", disable_install),
+                       ("disable-settings", disable_settings), ("disable-account", "Y")] {
+            hard.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    {
+        let mut settings = config::OVERWRITE_SETTINGS.write().unwrap();
+        settings.insert("custom-rendezvous-server".to_owned(), "remote.dcenter.eu".to_owned());
+        if !verification.is_empty() {
+            settings.insert("verification-method".to_owned(), verification.to_owned());
+        }
+    }
+}
+
+fn load_signed_custom_client() {
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());

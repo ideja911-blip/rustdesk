@@ -129,12 +129,15 @@ jobs:
       target_version: Windows10
 
   build-for-windows-flutter:
-    name: ${{ matrix.job.target }}
+    name: IT-MADE ${{ matrix.profile }} x64
     needs: [build-RustDeskTempTopMostWindow, generate-bridge]
     runs-on: ${{ matrix.job.os }}
+    env:
+      ITMADE_PROFILE: ${{ matrix.profile }}
     strategy:
       fail-fast: false
       matrix:
+        profile: [QuickSupport, Host, Administrator]
         job:
           # - { target: i686-pc-windows-msvc        , os: windows-2022                  }
           # - { target: x86_64-pc-windows-gnu       , os: windows-2022                  }
@@ -425,11 +428,11 @@ jobs:
           python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
           popd
           mkdir -p ./SignOutput
-          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
+          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/IT-MADE-${{ matrix.profile }}.exe
 
       - name: Upload IT-MADE test executable
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: IT-MADE-Test-Windows-x64
-          path: ./SignOutput/rustdesk-1.5.5-x86_64.exe
+          name: IT-MADE-${{ matrix.profile }}-Windows-x64
+          path: ./SignOutput/IT-MADE-${{ matrix.profile }}.exe
           if-no-files-found: error
