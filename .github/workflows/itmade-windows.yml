@@ -190,63 +190,42 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
-      - name: Install flutter
-        id: flutter
-        # arm64 builds with FLUTTER_WINDOWS_ARM_VERSION (>=3.44); x64 stays on FLUTTER_VERSION.
-        # subosito only ships an x64 Windows SDK (Flutter's release manifest lists x64 only),
-        # so it installs x64 on both arches. The arm64 runner re-bootstraps Dart to arm64 in
-        # the next step.
-        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225  # v2.12.0; https://github.com/subosito/flutter-action/issues/277
-        with:
-          channel: "stable"
-          flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
-          architecture: x64
-
-      - name: Force arm64 Dart SDK + engine
-        # The x64 SDK subosito installs bundles an x64 Dart with a matching engine-dart-sdk.stamp,
-        # so update_dart_sdk.ps1 short-circuits (stamp matches -> return) and keeps x64 Dart;
-        # `flutter build windows` then targets the Dart VM's arch = x64, even on this arm64 host.
-        # On this native-arm64 runner (PROCESSOR_ARCHITECTURE=ARM64), deleting the stamp and
-        # re-running update_dart_sdk.ps1 pulls the arm64 Dart (available since Flutter 3.44.0).
-        # https://github.com/flutter/flutter/issues/186730#issuecomment-4573214964
-        if: ${{ matrix.job.arch == 'aarch64' }}
-        run: |
-          $flutterRoot = "${{ steps.flutter.outputs['CACHE-PATH'] }}"
-          Write-Host "PROCESSOR_ARCHITECTURE=$env:PROCESSOR_ARCHITECTURE"
-          Write-Host "Flutter root: $flutterRoot"
-          Remove-Item -Force "$flutterRoot\bin\cache\engine-dart-sdk.stamp" -ErrorAction SilentlyContinue
-          & "$flutterRoot\bin\internal\update_dart_sdk.ps1"
-          # Confirm the Dart we ended up with is arm64 ("on windows_arm64"); fail loudly if not.
-          $dartVer = & "$flutterRoot\bin\dart.bat" --version 2>&1 | Out-String
-          Write-Host $dartVer
-          if ($dartVer -notmatch "windows_arm64") {
-            Write-Error "Expected an arm64 Dart SDK but got: $dartVer"
-            exit 1
-          }
-          & "$flutterRoot\bin\flutter.bat" precache --windows
-          # Fail fast if precache pulled the wrong-arch Windows engine: an arm64 Dart should
-          # fetch windows-arm64 engine artifacts. Bailing here saves the ~25min Rust build.
-          $engineDir = "$flutterRoot\bin\cache\artifacts\engine"
-          Write-Host "Engine artifacts present:"
-          Get-ChildItem $engineDir -Directory | Select-Object -ExpandProperty Name | Write-Host
-          if (-not (Test-Path "$engineDir\windows-arm64-release")) {
-            Write-Error "Expected windows-arm64-release engine artifacts but they are missing (wrong-arch SDK)."
-            exit 1
-          }
-
-      # https://github.com/flutter/flutter/issues/155685
-      # x64 only: arm64 uses the stock native arm64 Windows engine, and the rustdesk/engine
-      # windows-x64-release.zip is built for the 3.24-era x64 engine (matches FLUTTER_VERSION).
-      - name: Fix Flutter PATH
+      - name: Install Flutter SDK (verified x64 archive)
         shell: pwsh
         run: |
-          $root = "${{ steps.flutter.outputs['CACHE-PATH'] }}"
-          $bin = Join-Path $root "bin"
-          if (!(Test-Path "$bin\flutter.bat")) {
+          $ErrorActionPreference = 'Stop'
+          $version = $env:FLUTTER_VERSION
+          $archive = "stable/windows/flutter_windows_${version}-stable.zip"
+          $base = 'https://storage.googleapis.com/flutter_infra_release/releases'
+          $manifest = Invoke-RestMethod "$base/releases_windows.json"
+          $release = @($manifest.releases | Where-Object {
+            $_.version -eq $version -and $_.channel -eq 'stable' -and $_.archive -eq $archive
+          })
+          if ($release.Count -ne 1 -or $release[0].sha256 -notmatch '^[a-fA-F0-9]{64}$') {
+            throw "Cannot find unique Flutter SDK checksum for $version"
+          }
+          $zip = Join-Path $env:RUNNER_TEMP "flutter-$version.zip"
+          $dest = Join-Path $env:RUNNER_TEMP "itmade-flutter-$version"
+          Invoke-WebRequest -Uri "$base/$archive" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $release[0].sha256) {
+            throw 'Flutter SDK SHA-256 mismatch'
+          }
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          tar.exe -xf $zip -C $dest
+          if ($LASTEXITCODE -ne 0) { throw 'Flutter SDK extraction failed' }
+          $root = Join-Path $dest 'flutter'
+          $bin = Join-Path $root 'bin'
+          if (!(Test-Path "$bin\flutter.bat" -PathType Leaf)) {
             throw "Flutter SDK not found: $bin"
           }
+          git config --global --add safe.directory ($root -replace '\\','/')
+          if ($LASTEXITCODE -ne 0) { throw 'Git safe.directory failed' }
+          "ITMADE_FLUTTER_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:Path = "$bin;$env:Path"
           & "$bin\flutter.bat" --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       - name: Replace engine with rustdesk custom flutter engine
         if: ${{ matrix.job.arch == 'x86_64' }}
         run: |
@@ -256,7 +235,9 @@ jobs:
           # The `main` release is re-uploaded in place: a new engine needs its hash here.
           if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
-          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+          $engine = Join-Path $env:ITMADE_FLUTTER_ROOT 'bin/cache/artifacts/engine/windows-x64-release'
+          if (!(Test-Path $engine -PathType Container)) { throw "Engine directory missing: $engine" }
+          Copy-Item windows-x64-release/* -Destination $engine -Recurse -Force
 
       - name: Patch flutter
         # x64 stays on Flutter 3.24.5, which needs the dropdown filter patch.
@@ -264,8 +245,9 @@ jobs:
         if: ${{ matrix.job.arch == 'x86_64' }}
         shell: bash
         run: |
-          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
-          cd $(dirname $(dirname $(which flutter)))
+          sdk="$(cygpath -u "$ITMADE_FLUTTER_ROOT")"
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff "$sdk/"
+          cd "$sdk"
           if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
             git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
